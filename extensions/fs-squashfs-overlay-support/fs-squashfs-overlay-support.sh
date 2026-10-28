@@ -34,12 +34,19 @@
 #   4. run-init nukes the initramfs root and bind-mounts ${rootmnt} over /
 #      (it skips anything with a different st_dev, so /run/... survives)
 #
-# Degraded modes, in order, all of which still boot:
-#   no external disk found              -> root stays the read-only underlay
-#   disk has data but no valid marker   -> skipped, untouched; root stays read-only
+# Degraded modes, in order, all of which still boot AND stay usable:
+#   no external disk found              -> underlay remounted rw (stock Armbian)
+#   disk has data but no valid marker   -> skipped, untouched; underlay remounted rw
 #   disk is provably blank              -> partitioned + formatted + marked, then used
 #   no free loop device                 -> the underlay becomes the lower (writable)
-#   overlay mount fails                 -> root stays the read-only underlay
+#   overlay mount fails                 -> underlay remounted rw
+#
+# The fallback is a WRITABLE underlay on purpose. initramfs-tools mounts root
+# read-only unless the kernel command line says `rw`, and a stock Armbian image
+# is made writable by systemd-remount-fs from the / entry in /etc/fstab -- an
+# entry this image does not have, because the overlay owns /. Left read-only,
+# Armbian's first-boot services (resize, firstrun, firstlogin) cannot write and
+# the board drops to a bare root shell. See fallback_to_writable_underlay().
 #
 # Vars:
 #   SQUASHFS_COMPRESSION    zstd | xz | lzo | gzip        (default zstd)

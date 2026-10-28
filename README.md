@@ -466,6 +466,15 @@ LBA 0 写入），再把完整 Armbian 镜像烧到外置 USB2 盘或 mSATA，�
 很小的 ext4 分区；**首次启动时自动探测外置存储（mSATA/SATA/USB 盘），
 自动分区、格式化并初始化**为 overlay 上层，之后所有写入都落在外置盘上。
 
+**分区本身永远是 ext4，这一点不会变，也不是故障。** 分区里同时放着完整的
+rootfs 目录树（无外置盘时直接用它启动）和打包好的 `rootfs.squashfs`；启动后
+`/` 是 **overlay**（下层 squashfs + 上层外置盘），所以 `findmnt -o FSTYPE /`
+应显示 `overlay`，`lsblk -f` / `blkid` 显示分区是 `ext4`。判断堆叠是否生效看
+`findmnt /` 或 `/var/lib/armbian/overlay/mode`，不要看分区类型。
+
+另注：`resize2fs` 只做 ext4 原地扩容，**不可能**把分区改成别的文件系统；
+没有任何脚本会“把 squashfs 变回 ext4”。
+
 ```bash
 ./compile.sh BOARD=yjh-jm10-3588 BRANCH=vendor RELEASE=trixie \
   BUILD_DESKTOP=no BUILD_MINIMAL=no KERNEL_CONFIGURE=no \
@@ -508,16 +517,27 @@ squashfs-overlay.sh`，位于 `local-bottom` 的原因见文件头注释）：
    `run-init` 的清理只递归 `st_dev` 与 `/` 相同的条目，`/run` 下的挂载点
    因此全部保留，overlay 成为真正的根。
 
-降级路径（**任一环节失败都不会导致无法启动**，退化为只读根）：
+降级路径（**任一环节失败都不会导致无法启动，也不会卡在只读根**）：
 
 | 情况 | 行为 |
 | --- | --- |
-| 找不到外置盘（等 `SQUASHFS_OVERLAY_TIMEOUT` 秒） | 根保持只读 underlay |
+| 找不到外置盘（等 `SQUASHFS_OVERLAY_TIMEOUT` 秒） | underlay 重新挂成可写，等同普通 Armbian |
 | 外置盘带有**有效 marker** | 直接复用，数据不丢 |
-| 外置盘有数据但**没有有效 marker** | **跳过且完全不动**，根保持只读 |
+| 外置盘有数据但**没有有效 marker** | **跳过且完全不动**，underlay 挂成可写 |
 | 外置盘可证明为空白（blkid 无 TYPE/PTTYPE/LABEL/UUID） | 自动分区 + 格式化 + 写 marker 后使用 |
 | 没有空闲 loop 设备 | 退而用 underlay 当下层（overlay 仍可用，但可写） |
-| overlay 挂载失败 | 根保持只读 underlay |
+| overlay 挂载失败 | underlay 重新挂成可写 |
+
+降级时**必须**把 underlay 重新挂成可写，这不是可选项：initramfs-tools 默认把根
+挂成只读（`init` 里 `export readonly=y`，只有内核命令行给 `rw` 才改成可写），
+普通 Armbian 靠 `systemd-remount-fs` 按 `/etc/fstab` 的 `/` 条目重新挂载——而本
+镜像**故意没有**这个条目（`/` 由 overlay 接管）。若不再显式重挂，根会一直是只读，
+Armbian 的首次启动服务（`armbian-resize-filesystem`、`armbian-firstrun`、
+`armbian-firstlogin`）全部写不进去，开机直接落到 root 命令行。
+
+overlay 成功挂载时，脚本会写 `/root/.no_rootfs_resize`：此时 `findmnt` 看到的
+`/` 是伪文件系统 `overlay`，`armbian-resize-filesystem` 找不到可拉伸的分区，
+只会去跑 `resize2fs overlay` 并失败。用上游自己的开关让它干净地自我禁用。
 
 ### 校验 marker：只有它不存在时才初始化
 

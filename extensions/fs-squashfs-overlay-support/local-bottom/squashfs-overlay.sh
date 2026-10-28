@@ -458,7 +458,8 @@ main() {
 		esac
 	done
 	if [ "${armbian_overlay}" != "yes" ]; then
-		log "armbian_overlay not requested; leaving the root read-only"
+		log "armbian_overlay not requested"
+		fallback_to_writable_underlay
 		return 0
 	fi
 
@@ -468,7 +469,8 @@ main() {
 
 	squashfs="${rootmnt}/boot/armbian/rootfs.squashfs"
 	if [ ! -r "${squashfs}" ]; then
-		warn "no ${squashfs}; leaving the root read-only"
+		warn "no ${squashfs}"
+		fallback_to_writable_underlay
 		return 0
 	fi
 
@@ -493,7 +495,8 @@ main() {
 			# typo in SQUASHFS_OVERLAY_DISK cannot wipe a live disk.
 			if ! device_is_blank "${candidate}"; then
 				warn "${candidate} has no valid overlay marker and is not blank; refusing to initialize it"
-				warn "leaving the root read-only; erase that disk manually if you want it used"
+				warn "erase that disk manually if you want it used"
+				fallback_to_writable_underlay
 				return 0
 			fi
 			overlay_part_dev="$(prepare_disk "${overlay_disk}" || true)"
@@ -522,7 +525,8 @@ main() {
 			overlay_part_dev="${existing}"
 		else
 			if ! wait_for_candidates; then
-				warn "no external disk after ${overlay_timeout}s; leaving the root read-only"
+				warn "no external disk after ${overlay_timeout}s"
+				fallback_to_writable_underlay
 				return 0
 			fi
 			for cand in $(list_candidate_disks); do
@@ -544,14 +548,16 @@ main() {
 	fi
 
 	if [ -z "${overlay_part_dev}" ] || [ ! -b "${overlay_part_dev}" ]; then
-		warn "no usable overlay filesystem; leaving the root read-only"
+		warn "no usable overlay filesystem"
+		fallback_to_writable_underlay
 		return 0
 	fi
 
 	# --- mount the upper --------------------------------------------------
 	mkdir -p /run/overlay-upper
 	if ! mount -t ext4 -o rw,noatime "${overlay_part_dev}" /run/overlay-upper; then
-		warn "could not mount ${overlay_part_dev}; leaving the root read-only"
+		warn "could not mount ${overlay_part_dev}"
+		fallback_to_writable_underlay
 		return 0
 	fi
 	mkdir -p /run/overlay-upper/upper /run/overlay-upper/work /run/overlay-upper/state
@@ -568,9 +574,10 @@ main() {
 	done
 	if [ -n "${loopdev}" ]; then
 		if ! mount -t squashfs -r "${loopdev}" /run/lower; then
-			warn "could not mount the squashfs on ${loopdev}; leaving the root read-only"
+			warn "could not mount the squashfs on ${loopdev}"
 			losetup -d "${loopdev}" 2> /dev/null || true
 			umount /run/overlay-upper 2> /dev/null || true
+			fallback_to_writable_underlay
 			return 0
 		fi
 	else
@@ -579,8 +586,9 @@ main() {
 		warn "no free loop device; using the underlay as the overlay lower"
 		mkdir -p /run/underlay
 		mount -o bind "${rootmnt}" /run/underlay || {
-			warn "could not bind the underlay; leaving the root read-only"
+			warn "could not bind the underlay"
 			umount /run/overlay-upper 2> /dev/null || true
+			fallback_to_writable_underlay
 			return 0
 		}
 	fi
@@ -593,11 +601,12 @@ main() {
 	if ! mount -t overlay \
 		-o "lowerdir=${lower_path},upperdir=/run/overlay-upper/upper,workdir=/run/overlay-upper/work" \
 		overlay "${rootmnt}"; then
-		warn "overlayfs mount failed; leaving the root read-only"
+		warn "overlayfs mount failed"
 		[ -n "${loopdev}" ] && losetup -d "${loopdev}" 2> /dev/null
 		umount /run/lower 2> /dev/null || true
 		umount /run/underlay 2> /dev/null || true
 		umount /run/overlay-upper 2> /dev/null || true
+		fallback_to_writable_underlay
 		return 0
 	fi
 
@@ -618,7 +627,41 @@ main() {
 	mkdir -p "${rootmnt}/var/lib/armbian/overlay"
 	echo "squashfs+overlayfs" > "${rootmnt}/var/lib/armbian/overlay/mode" 2> /dev/null || true
 
+	# armbian-resize-filesystem resolves / through findmnt, which reports the
+	# pseudo-filesystem `overlay`, so it cannot find a partition to grow and
+	# ends up running `resize2fs overlay`. Its own opt-out is /root/.no_rootfs_resize:
+	# use it, so the service disables itself cleanly instead of logging a failure.
+	# Nothing is lost -- the underlay stays image-sized by design, writes land on
+	# the external disk.
+	mkdir -p "${rootmnt}/root" 2> /dev/null || true
+	touch "${rootmnt}/root/.no_rootfs_resize" 2> /dev/null || true
+
 	log "root is now SquashFS + OverlayFS (upper on ${overlay_part_dev})"
+	return 0
+}
+
+# Leave the board bootable AND usable when the stack cannot be built.
+#
+# initramfs-tools mounts the root read-only unless the kernel command line says
+# `rw` (init: `export readonly=y`; scripts/local then passes -r to mount). A
+# stock Armbian image is then made writable by systemd-remount-fs, which
+# remounts / according to the / entry in /etc/fstab -- and this image has no
+# such entry, because the overlay owns /. Without an explicit remount here the
+# root stays read-only for the whole session, and Armbian's first-boot services
+# (armbian-resize-filesystem, armbian-firstrun, armbian-firstlogin) cannot
+# write: the board drops to a bare root shell on first boot.
+#
+# Remounting is the whole fallback. The underlay is a normal ext4 rootfs, so a
+# writable mount gives a stock Armbian image; the packed squashfs is simply
+# unused until a usable external disk shows up on a later boot.
+fallback_to_writable_underlay() {
+	[ -n "${overlay_fallback_done}" ] && return 0
+	overlay_fallback_done=1
+	if mount -o remount,rw "${rootmnt}" 2> /dev/null; then
+		log "root remounted read-write on the underlay (no overlay this boot)"
+	else
+		warn "could not remount ${rootmnt} read-write; the system stays read-only"
+	fi
 	return 0
 }
 
