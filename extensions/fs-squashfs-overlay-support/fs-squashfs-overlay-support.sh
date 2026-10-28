@@ -1,4 +1,4 @@
-# @description SquashFS + OverlayFS root filesystem. The rootfs is packed into a read-only `/boot/armbian/rootfs.squashfs` inside the image; at boot a `local-bottom` script auto-detects external storage (mSATA / SATA / USB disk), partitions and formats it on first boot, and stacks an OverlayFS upper on top of the SquashFS lower. The board keeps a tiny read-only root on eMMC/SD and every write lands on the external disk. Enabled automatically when `ROOTFS_TYPE=squashfs-overlay` is set in `main-config.sh`.
+# @description SquashFS + OverlayFS root filesystem. The rootfs is packed into a read-only `/boot/armbian/rootfs.squashfs` inside the image; on first boot a prompt (running before `armbian-firstrun`) lists the disks, the operator picks one and confirms a warning, and only then is it partitioned and formatted. The initramfs then stacks an OverlayFS upper on top of the SquashFS lower at every boot. The board keeps a tiny root on eMMC/SD and every write lands on the chosen disk. Enabled automatically when `ROOTFS_TYPE=squashfs-overlay` is set in `main-config.sh`.
 #
 # Image layout (single ext4 partition, no separate /boot):
 #   /boot/armbian/rootfs.squashfs   read-only lower, packed at build time
@@ -17,15 +17,14 @@
 #   a cheap pre-filter; 16 bytes of user-visible text is not proof of ownership.
 #   The check is read-only (mount ro, read, umount) and runs BEFORE any write.
 #
-#   A disk is initialized only when it is PROVABLY BLANK: blkid finds no TYPE,
-#   PTTYPE, LABEL or UUID on the whole disk. A disk holding data but no valid
-#   marker is skipped and left completely untouched -- the root simply stays
-#   read-only for that boot. The marker is stamped by format_partition() right
-#   after mke2fs, so the next boot reclaims the disk instead of re-initializing
-#   it and losing everything written in between.
+#   Nothing is ever formatted without an explicit choice. On first boot
+#   armbian-squashfs-overlay-setup asks which disk may be used, prints what will
+#   be destroyed, and requires the operator to type the disk name. Only then is
+#   the disk partitioned, formatted and stamped with the marker.
 #
-#   Forcing SQUASHFS_OVERLAY_DISK does not bypass this: a non-blank disk without
-#   a valid marker is refused, so a typo cannot wipe a live disk.
+#   The initramfs script is claim-only: it looks for a filesystem that already
+#   carries a valid marker and never partitions, formats or wipes. A disk
+#   without a marker is ignored and the boot falls back to a writable ext4 root.
 #
 # Boot flow (see local-bottom/squashfs-overlay.sh for why local-bottom):
 #   1. the kernel boots the ext4 underlay, initramfs mounts it read-only at ${rootmnt}
@@ -37,7 +36,7 @@
 # Degraded modes, in order, all of which still boot AND stay usable:
 #   no external disk found              -> underlay remounted rw (stock Armbian)
 #   disk has data but no valid marker   -> skipped, untouched; underlay remounted rw
-#   disk is provably blank              -> partitioned + formatted + marked, then used
+#   disk was prepared by the wizard     -> claimed via its marker and used
 #   no free loop device                 -> the underlay becomes the lower (writable)
 #   overlay mount fails                 -> underlay remounted rw
 #
@@ -51,7 +50,8 @@
 # Vars:
 #   SQUASHFS_COMPRESSION    zstd | xz | lzo | gzip        (default zstd)
 #   SQUASHFS_OVERLAY_LABEL  ext4 label of the overlay fs    (default ARMBIAN_OVL)
-#   SQUASHFS_OVERLAY_DISK   force a disk (e.g. /dev/sda)    (default: auto-detect)
+#   SQUASHFS_OVERLAY_DISK   disk chosen by the first-boot prompt (written there)
+#   SQUASHFS_OVERLAY_FALLBACK_DISK  tried by name when nothing is configured (default /dev/sda)
 #   SQUASHFS_OVERLAY_PART   partition number to create/use   (default 1)
 #   SQUASHFS_OVERLAY_SIZE   unused at build time; reserved for a size hint
 #   SQUASHFS_OVERLAY_TIMEOUT seconds to wait for a disk     (default 20)
@@ -71,9 +71,11 @@ function add_host_dependencies__add_squashfs_overlay_tooling() {
 
 function extension_prepare_config__prepare_squashfs_overlay() {
 	# e2fsprogs is already in every Armbian image package list; ask for it
-	# explicitly so the guarantee survives a list edit.
-	display_alert "Extension: ${EXTENSION}: Adding extra packages to image" "e2fsprogs squashfs-tools" "info"
-	add_packages_to_image e2fsprogs squashfs-tools
+	# explicitly so the guarantee survives a list edit. fdisk/parted/util-linux
+	# are for the first-boot overlay setup, which partitions and formats the
+	# chosen disk in the real system (the initramfs no longer does any of that).
+	display_alert "Extension: ${EXTENSION}: Adding extra packages to image" "e2fsprogs squashfs-tools fdisk parted util-linux" "info"
+	add_packages_to_image e2fsprogs squashfs-tools fdisk parted util-linux
 
 	if [[ -z "${SQUASHFS_COMPRESSION}" ]]; then
 		declare -g SQUASHFS_COMPRESSION="zstd"
@@ -240,7 +242,34 @@ function pre_customize_image__install_squashfs_overlay_initramfs() {
 		run_host_command_logged install -m 0755 "${hook_src}" "${hook_dst}"
 	fi
 
-	display_alert "Extension: ${EXTENSION}: Installed initramfs pieces" "local-bottom script + mke2fs/fdisk hook" "info"
+	display_alert "Extension: ${EXTENSION}: Installed initramfs pieces" "local-bottom script + losetup/blkid hook" "info"
+	return 0
+}
+
+# Install the first-boot setup that asks the operator which disk may be used.
+#
+# This is the ONLY place a disk is ever partitioned and formatted. The initramfs
+# script only claims a filesystem that already carries our marker, so nothing
+# destructive can happen without this prompt having been answered.
+#
+# The unit runs Before=armbian-firstrun.service: the choice (and the reboot it
+# offers) happens before Armbian starts writing first-boot state to the root.
+function pre_customize_image__install_squashfs_overlay_setup() {
+	if [[ "${ROOTFS_TYPE}" != "squashfs-overlay" ]]; then
+		return 0
+	fi
+
+	local src_dir="${EXTENSION_DIR}/setup"
+	local script_src="${src_dir}/armbian-squashfs-overlay-setup"
+	local unit_src="${src_dir}/armbian-squashfs-overlay-setup.service"
+	[[ -f "${script_src}" ]] || exit_with_error "Missing first-boot setup script" "${script_src}"
+	[[ -f "${unit_src}" ]] || exit_with_error "Missing first-boot setup unit" "${unit_src}"
+
+	run_host_command_logged install -m 0755 "${script_src}" "${SDCARD}/usr/lib/armbian/armbian-squashfs-overlay-setup"
+	run_host_command_logged install -m 0644 "${unit_src}" "${SDCARD}/lib/systemd/system/armbian-squashfs-overlay-setup.service"
+
+	chroot_sdcard systemctl enable armbian-squashfs-overlay-setup.service
+	display_alert "Extension: ${EXTENSION}: Installed first-boot overlay setup" "prompts before armbian-firstrun" "info"
 	return 0
 }
 

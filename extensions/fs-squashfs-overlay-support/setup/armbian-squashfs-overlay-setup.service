@@ -1,0 +1,29 @@
+# Armbian SquashFS + OverlayFS first-boot setup
+#
+# Runs before the normal Armbian first-boot tasks, so the operator picks the
+# overlay disk (and sees the warning) before anything else writes to the root.
+# Takes over the console because the choice must be made by a human.
+#
+# The service stays enabled; the script exits immediately once the decision is
+# recorded in /boot/armbian/overlay.setup or once the overlay is already active.
+
+[Unit]
+Description=Armbian SquashFS overlay disk setup
+Documentation=file:/usr/share/doc/armbian/README.squashfs-overlay
+Before=armbian-firstrun.service armbian-firstlogin.service
+After=local-fs.target
+Conflicts=getty@tty1.service serial-getty@ttyFIQ0.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+StandardInput=tty-force
+StandardOutput=tty
+TTYPath=/dev/console
+TTYReset=yes
+TTYVHangup=yes
+ExecStart=/usr/lib/armbian/armbian-squashfs-overlay-setup start
+TimeoutStartSec=30min
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,300 @@
+#!/bin/bash
+#
+# SPDX-License-Identifier: GPL-2.0
+#
+# First-boot setup for the SquashFS + OverlayFS root.
+#
+# Runs BEFORE armbian-firstrun (see the unit's Before=). Lists the disks that
+# can hold the writable overlay, lets the operator pick one, warns in no
+# uncertain terms, formats it, and records the choice for the initramfs. After
+# that the normal Armbian first-boot flow continues.
+#
+# Why a prompt instead of auto-detection: the previous behaviour formatted a
+# disk that merely looked blank, with no way to say no. Choosing is the whole
+# point here -- nothing is written without an explicit confirmation naming the
+# disk.
+#
+# The overlay itself is stacked by the initramfs on the NEXT boot: the root is
+# already mounted at this point and cannot be re-stacked at runtime. That is
+# also why the wizard offers to reboot: anything armbian-firstrun wrote on this
+# boot would land on the underlay and be invisible once the overlay takes over
+# (its lower is the squashfs packed at build time, its upper is the disk just
+# formatted).
+
+set -u
+
+MARKER_MAGIC="ARMBIAN_OVL_MARKER"
+MARKER_VERSION="v1"
+OVERLAY_LABEL="ARMBIAN_OVL"
+ENV_FILE="/boot/armbian/overlay.env"
+STATE_FILE="/boot/armbian/overlay.setup"
+STATE_DIR="/var/lib/armbian/overlay"
+
+say() { printf '%s\n' "$*"; }
+blank() { printf '\n'; }
+warn() { printf 'WARNING: %s\n' "$*"; }
+
+# Root device of the running system, so it can never be offered for formatting.
+boot_disk_name() {
+	local src name
+	src="$(findmnt -n -o SOURCE / 2> /dev/null)"
+	case "${src}" in
+		/dev/*) ;;
+		*) # overlay or anything else: fall back to the device behind the mount
+			src="$(findmnt -n -o SOURCE --target /boot 2> /dev/null)"
+			case "${src}" in /dev/*) ;; *) return 0 ;; esac
+			;;
+	esac
+	name="${src#/dev/}"
+	case "${name}" in
+		mmcblk[0-9]p[0-9] | nvme[0-9]n[0-9]p[0-9]) name="${name%p[0-9]}" ;;
+		sd[a-z][0-9] | hd[a-z][0-9] | vd[a-z][0-9]) name="${name%[0-9]}" ;;
+	esac
+	printf '%s' "${name}"
+}
+
+human_size() { # $1 = 512-byte sectors
+	local bytes=$(( $1 * 512 ))
+	if [ "${bytes}" -ge 1000000000 ]; then
+		printf '%d GiB' $(( bytes / 1000000000 ))
+	else
+		printf '%d MiB' $(( bytes / 1000000 ))
+	fi
+}
+
+# Whole disks that could hold the overlay: real block devices, not the boot
+# disk, not virtual, and big enough to be worth offering.
+list_disks() {
+	local entry name size
+	for entry in /sys/class/block/*; do
+		[ -d "${entry}" ] || continue
+		name="${entry##*/}"
+		case "${name}" in
+			sd[a-z] | hd[a-z] | vd[a-z] | nvme[0-9]n[0-9] | mmcblk[0-9]) ;;
+			*) continue ;;
+		esac
+		[ -n "${boot_disk:-}" ] && [ "${name}" = "${boot_disk}" ] && continue
+		[ -r "${entry}/size" ] || continue
+		size="$(cat "${entry}/size" 2> /dev/null || echo 0)"
+		[ "${size}" -gt 131072 ] || continue # < 64 MiB: not a data disk
+		printf '%s %s %s\n' "${name}" "${size}" "$(disk_model "${name}")"
+	done
+}
+
+disk_model() {
+	local m
+	m="$(cat "/sys/class/block/$1/device/model" 2> /dev/null | tr -s ' ' | sed 's/ *$//')"
+	[ -n "${m}" ] || m="$(cat "/sys/class/block/$1/device/name" 2> /dev/null)"
+	[ -n "${m}" ] || m="unknown model"
+	printf '%s' "${m}"
+}
+
+# Write the marker the initramfs verifies before reusing a filesystem.
+write_marker() { # $1 = mountpoint, $2 = fs uuid
+	mkdir -p "$1/state" || return 1
+	printf '%s %s uuid=%s\n' "${MARKER_MAGIC}" "${MARKER_VERSION}" "$2" > "$1/state/marker" || return 1
+}
+
+# Format whole disk $1 as a single ext4 partition labelled ARMBIAN_OVL and
+# stamp the marker. Destructive by definition; the caller has confirmed.
+format_disk() {
+	local disk="$1" part
+
+	say "Wiping old signatures on ${disk}..."
+	wipefs -a "${disk}" > /dev/null 2>&1 || true
+
+	say "Creating a new partition table on ${disk}..."
+	printf 'o\nn\np\n1\n\n\nw\n' | fdisk "${disk}" > /dev/null 2>&1 || {
+		warn "fdisk failed on ${disk}"
+		return 1
+	}
+	partprobe "${disk}" > /dev/null 2>&1 || true
+	udevadm settle > /dev/null 2>&1 || true
+
+	part="${disk}$(partition_suffix "${disk}")1"
+	local waited=0
+	while [ ! -b "${part}" ] && [ "${waited}" -lt 15 ]; do
+		sleep 1
+		waited=$((waited + 1))
+		if [ "${waited}" -eq 5 ]; then
+			partprobe "${disk}" > /dev/null 2>&1 || true
+			udevadm settle > /dev/null 2>&1 || true
+		fi
+	done
+	if [ ! -b "${part}" ]; then
+		warn "partition ${part} did not appear"
+		return 1
+	fi
+
+	say "Formatting ${part} as ext4 (label ${OVERLAY_LABEL})..."
+	mke2fs -q -F -t ext4 -L "${OVERLAY_LABEL}" "${part}" || {
+		warn "mke2fs failed on ${part}"
+		return 1
+	}
+
+	local fs_uuid
+	fs_uuid="$(blkid -p -c /dev/null -o value -s UUID "${part}" 2> /dev/null)"
+	if [ -z "${fs_uuid}" ]; then
+		warn "could not read the UUID of ${part}"
+		return 1
+	fi
+
+	local mnt
+	mnt="$(mktemp -d)"
+	if mount -t ext4 "${part}" "${mnt}"; then
+		write_marker "${mnt}" "${fs_uuid}" || warn "could not write the overlay marker"
+		umount "${mnt}"
+	else
+		warn "could not mount ${part} to write the marker"
+	fi
+	rmdir "${mnt}" 2> /dev/null || true
+
+	say "Done: ${part} is ready (uuid=${fs_uuid})"
+	return 0
+}
+
+partition_suffix() {
+	case "$1" in
+		mmcblk[0-9] | nvme[0-9]n[0-9]) printf 'p' ;;
+		*) printf '' ;;
+	esac
+}
+
+# Record the chosen disk in the underlay's /boot/armbian/overlay.env, which is
+# the copy the initramfs reads (it mounts the underlay, not the overlay).
+record_choice() {
+	local disk="$1"
+	if [ ! -f "${ENV_FILE}" ]; then
+		mkdir -p "$(dirname "${ENV_FILE}")"
+		printf '# Generated by armbian-squashfs-overlay-setup\n' > "${ENV_FILE}"
+	fi
+	if grep -q '^SQUASHFS_OVERLAY_DISK=' "${ENV_FILE}"; then
+		sed -i -e "s|^SQUASHFS_OVERLAY_DISK=.*|SQUASHFS_OVERLAY_DISK=${disk}|" "${ENV_FILE}"
+	else
+		printf 'SQUASHFS_OVERLAY_DISK=%s\n' "${disk}" >> "${ENV_FILE}"
+	fi
+	printf 'done %s\n' "${disk}" > "${STATE_FILE}"
+}
+
+main() {
+	# Already running on the stack: nothing to set up.
+	if [ "$(findmnt -n -o FSTYPE / 2> /dev/null)" = "overlay" ]; then
+		exit 0
+	fi
+	# Decided on an earlier boot (chosen or declined): never ask twice.
+	if [ -f "${STATE_FILE}" ]; then
+		exit 0
+	fi
+	# No console to ask on: leave the system alone rather than block the boot.
+	if [ ! -t 0 ]; then
+		warn "no interactive console; skipping the overlay setup"
+		printf 'skipped no-console\n' > "${STATE_FILE}" 2> /dev/null || true
+		exit 0
+	fi
+
+	boot_disk="$(boot_disk_name)"
+
+	blank
+	say "=================================================================="
+	say " SquashFS + OverlayFS root: choose the writable overlay disk"
+	say "=================================================================="
+	blank
+	say "This image keeps a read-only SquashFS root and writes every change to"
+	say "one disk of your choice. Pick a disk that may be COMPLETELY ERASED."
+	blank
+	if [ -n "${boot_disk}" ]; then
+		say "The disk this system booted from (${boot_disk}) is not offered."
+		blank
+	fi
+
+	local disks
+	disks="$(list_disks)"
+	if [ -z "${disks}" ]; then
+		warn "no usable disk found"
+		say "The system will run on the plain ext4 root instead."
+		printf 'skipped no-disk\n' > "${STATE_FILE}" 2> /dev/null || true
+		exit 0
+	fi
+
+	say "Available disks:"
+	blank
+	local i=0 name size model
+	while read -r name size model; do
+		[ -n "${name}" ] || continue
+		i=$((i + 1))
+		printf '  [%d] /dev/%-10s %8s  %s\n' "${i}" "${name}" "$(human_size "${size}")" "${model}"
+	done <<< "${disks}"
+	blank
+
+	local choice picked="" picked_size=""
+	while :; do
+		printf 'Enter a number, or "q" to keep the plain ext4 root: '
+		read -r choice || choice="q"
+		case "${choice}" in
+			q | Q | quit | exit) break ;;
+			'' | *[!0-9]*) warn "enter a number from the list"; continue ;;
+		esac
+		if [ "${choice}" -lt 1 ] || [ "${choice}" -gt "${i}" ]; then
+			warn "enter a number between 1 and ${i}"
+			continue
+		fi
+		picked="$(printf '%s\n' "${disks}" | sed -n "${choice}p" | awk '{print $1}')"
+		picked_size="$(printf '%s\n' "${disks}" | sed -n "${choice}p" | awk '{print $2}')"
+		break
+	done
+
+	if [ -z "${picked}" ]; then
+		blank
+		say "Keeping the plain ext4 root. The SquashFS image stays unused."
+		printf 'skipped declined\n' > "${STATE_FILE}" 2> /dev/null || true
+		exit 0
+	fi
+
+	blank
+	say "##################################################################"
+	warn "ALL DATA ON /dev/${picked} ($(human_size "${picked_size}"), $(disk_model "${picked}"))"
+	warn "WILL BE DESTROYED. It will be repartitioned and formatted as ext4."
+	warn "This cannot be undone."
+	say "##################################################################"
+	blank
+	local confirm=""
+	printf 'Type the disk name without /dev/ (i.e. "%s") to continue: ' "${picked}"
+	read -r confirm || confirm=""
+	if [ "${confirm}" != "${picked}" ]; then
+		blank
+		say "Cancelled; nothing was written. Keeping the plain ext4 root."
+		printf 'skipped cancelled\n' > "${STATE_FILE}" 2> /dev/null || true
+		exit 0
+	fi
+
+	blank
+	if ! format_disk "/dev/${picked}"; then
+		warn "formatting failed; keeping the plain ext4 root"
+		printf 'failed %s\n' "${picked}" > "${STATE_FILE}" 2> /dev/null || true
+		exit 0
+	fi
+
+	record_choice "/dev/${picked}"
+	mkdir -p "${STATE_DIR}" 2> /dev/null || true
+
+	blank
+	say "=================================================================="
+	say " The overlay disk is ready. The switch happens on the next boot:"
+	say " / is already mounted, so it cannot be re-stacked now."
+	say ""
+	say " Rebooting first also keeps this boot's changes: once the overlay is"
+	say " active its lower layer is the packed SquashFS, so anything written"
+	say " to the ext4 root now would no longer be visible."
+	say "=================================================================="
+	blank
+	say "Press Enter to reboot now (10s), or Ctrl-C to stay on the plain root:"
+	if read -r -t 10 _; then
+		reboot
+	fi
+	exit 0
+}
+
+case "${1:-start}" in
+	start) main ;;
+	*) echo "Usage: $0 [start]" >&2; exit 0 ;;
+esac

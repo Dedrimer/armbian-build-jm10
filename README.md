@@ -463,8 +463,9 @@ LBA 0 写入），再把完整 Armbian 镜像烧到外置 USB2 盘或 mSATA，�
 
 构建一个「只读 SquashFS 根 + 外置盘 OverlayFS 可写层」的镜像。整个根文件
 系统被打包成镜像内的 `/boot/armbian/rootfs.squashfs`，eMMC/SD 上只放一个
-很小的 ext4 分区；**首次启动时自动探测外置存储（mSATA/SATA/USB 盘），
-自动分区、格式化并初始化**为 overlay 上层，之后所有写入都落在外置盘上。
+很小的 ext4 分区；**首次启动时先弹出一个交互提示，列出可用磁盘，由你选择
+其中一块作为 overlay 上层**，确认并输入盘名后才分区、格式化，之后所有写入都落在
+这块盘上。
 
 **分区本身永远是 ext4，这一点不会变，也不是故障。** 分区里同时放着完整的
 rootfs 目录树（无外置盘时直接用它启动）和打包好的 `rootfs.squashfs`；启动后
@@ -521,10 +522,9 @@ squashfs-overlay.sh`，位于 `local-bottom` 的原因见文件头注释）：
 
 | 情况 | 行为 |
 | --- | --- |
-| 找不到外置盘（等 `SQUASHFS_OVERLAY_TIMEOUT` 秒） | underlay 重新挂成可写，等同普通 Armbian |
-| 外置盘带有**有效 marker** | 直接复用，数据不丢 |
-| 外置盘有数据但**没有有效 marker** | **跳过且完全不动**，underlay 挂成可写 |
-| 外置盘可证明为空白（blkid 无 TYPE/PTTYPE/LABEL/UUID） | 自动分区 + 格式化 + 写 marker 后使用 |
+| 还没有选过盘（首次启动还没做选择） | underlay 重新挂成可写，等同普通 Armbian |
+| 选定的盘带有**有效 marker** | 直接复用，数据不丢 |
+| 选定的盘没有 marker（盘被换掉/被擦过） | **跳过且完全不动**，underlay 挂成可写，并提示重跑首次设置 |
 | 没有空闲 loop 设备 | 退而用 underlay 当下层（overlay 仍可用，但可写） |
 | overlay 挂载失败 | underlay 重新挂成可写 |
 
@@ -553,33 +553,60 @@ ARMBIAN_OVL_MARKER v1 uuid=<该文件系统自身的 UUID>
 
 - **有有效 marker**（magic + 版本 + UUID 与文件系统实际 UUID 一致）→ 这块盘
   是自己的，直接复用，不清空、不格式化，数据完整保留。
-- **没有有效 marker**（没有该文件、内容损坏、UUID 不符、magic/版本不对）→
-  **不是自己的**，再看整盘是否可证明为空白：
-  - 空白（blkid 探不到任何 TYPE/PTTYPE/LABEL/UUID）→ 分区、格式化并写入 marker；
-  - 只有分区表、但任何分区上都没有文件系统 → 视为可初始化（旧分区表不算数据）；
-  - 任何一个设备上存在文件系统 → **跳过这块盘，不做任何写操作**，本次启动退回可写 ext4 根。
+- **没有有效 marker** → **不是自己的**。启动脚本据此放弃 overlay，本次启动退回
+  可写 ext4 根；它**不会**去格式化、分区或擦除任何东西。
 
-探不到结果时**按“有数据”处理**（fail closed）：blkid 不存在、设备读不了、I/O 报错
-都算“无法证明为空”，因此绝不初始化。只有 blkid 明确返回“找不到该 tag”（exit 2）
-才算空白——这条区分很关键，否则在缺 blkid 的环境里每块盘都会被当成空白盘擦掉。
+写 marker 只发生在首次启动的交互设置里：操作者选定盘、看到警告、手打盘名确认之后，
+脚本才 `wipefs` → 分区 → `mke2fs` → 写入 marker。也就是说**只有经过确认的那一次**
+会动盘，日常启动是纯粹的只读认领。
 
-这个检查是只读的（只读挂载 → 读文件 → 卸载），并且发生在任何写操作**之前**，
-所以误判不可能造成数据丢失：只有在已经证明盘是空白的情况下才会初始化它。
+### 首次启动：选择 overlay 盘（交互）
 
-### 外置盘的选取顺序
+镜像**不会**自己挑一块盘擦掉。首次启动时，`armbian-squashfs-overlay-setup.service`
+在 `armbian-firstrun` **之前**运行，接管控制台并提示：
 
-1. `SQUASHFS_OVERLAY_DISK`（或内核参数 `squashfs_overlay_disk=`）显式指定 → 只试这块；
-2. 自动探测：先找已认领的 marker，再找第一块可证明为空白的整盘；
-3. 仍然没有 → **按名字试 `/dev/sda`**。
+```
+==================================================================
+ SquashFS + OverlayFS root: choose the writable overlay disk
+==================================================================
 
-第 3 步就是本机单盘位的情况：M.2/NGFF 盘只挂一块时枚举为 `/dev/sda`（SATA PM 卡
-拆成多路的情况暂不支持）。自动探测会漏掉它——尤其是这块盘以前用过、还留着分区表
-的时候，`disk_is_blank` 会永远拒绝它，所以要按名字再试一次。这一步走的是同一套
-安全检查：**引导盘拒绝**（不能拿正在运行的系统开刀）、**有文件系统的盘拒绝**。
-可用 `SQUASHFS_OVERLAY_FALLBACK_DISK=/dev/sdb` 改掉这个默认值。
+This image keeps a read-only SquashFS root and writes every change to
+one disk of your choice. Pick a disk that may be COMPLETELY ERASED.
 
-想让一块“有旧数据”的盘被接管，先手工清掉它的签名（`wipefs -a /dev/sda` 或整盘
-擦除），下次启动就会被自动初始化。
+The disk this system booted from (mmcblk0) is not offered.
+
+Available disks:
+
+  [1] /dev/sda         512 GiB  Fanxiang S100Pro
+
+Enter a number, or "q" to keep the plain ext4 root:
+```
+
+选中后还会再要一次确认，且**必须手打盘名**（例如 `sda`）才会真正开始：
+
+```
+##################################################################
+WARNING: ALL DATA ON /dev/sda (512 GiB, Fanxiang S100Pro)
+WILL BE DESTROYED. It will be repartitioned and formatted as ext4.
+This cannot be undone.
+##################################################################
+Type the disk name without /dev/ (i.e. "sda") to continue:
+```
+
+- 选 `q`、输错确认、或格式化失败 → **什么都不写**，系统继续用普通 ext4 根。
+- 每个决定都会记到 `/boot/armbian/overlay.setup`，之后不再重复询问。
+  （想重新选择：删掉这个文件再启动。）
+- 选择结果写入 `/boot/armbian/overlay.env` 的 `SQUASHFS_OVERLAY_DISK`。
+
+设置完成后会提示**重启**（10 秒倒计时，回车立即重启）：`/` 此刻已经挂载，无法在
+运行时换成 overlay；而且先重启才能保住这次启动的写入——overlay 生效后下层是构建时
+打包的 SquashFS，之前写在 ext4 根上的内容将不再可见。重启后 overlay 生效，再由
+`armbian-firstrun` 完成常规首次启动任务（建用户、SSH 密钥等全部落在 overlay 上）。
+
+启动时若没找到已配置的盘，依次尝试：`SQUASHFS_OVERLAY_DISK` 指定的盘 → 任何带有效
+marker 的分区 → 按名字试 `SQUASHFS_OVERLAY_FALLBACK_DISK`（默认 `/dev/sda`，本机
+单盘位 M.2/NGFF 的枚举名；SATA PM 卡拆成多路的情况暂不支持）。这三步都**只认领
+已有 marker 的文件系统，绝不格式化**。
 marker 由 `format_partition()` 在 `mke2fs` 成功后立刻写入，因此下次启动会重新
 认领这块盘，而不是再次初始化、丢掉期间写入的数据。
 
