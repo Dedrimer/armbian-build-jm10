@@ -105,13 +105,17 @@ function with_apt_update_mirror() {
 	# Substitute only the host part of a `URIs: http://HOST/path` line. The
 	# scheme, suites and components are left exactly as written, so the result is
 	# a valid source pointing at the same content on the mirror.
+	#
+	# Plain `sed -i`, NOT run_host_command_logged: that helper rejoins "$*" and
+	# re-parses it through `bash -c`, so a sed expression containing spaces or
+	# `|` delimiters gets word-split into separate commands and dies with 127.
 	declare -a rewritten=()
 	local upstream mirror
 	for file in "${source_files[@]}"; do
 		for upstream in "${!APT_UPDATE_MIRROR_MAP[@]}"; do
 			mirror="${APT_UPDATE_MIRROR_MAP[${upstream}]}"
 			if grep -q -- "${upstream}" "${file}"; then
-				run_host_command_logged sed -i -e "s|${upstream}|${mirror}|g" "${file}"
+				sed -i -e "s|${upstream}|${mirror}|g" "${file}"
 				rewritten+=("$(basename "${file}"): ${upstream} -> ${mirror}")
 			fi
 		done
