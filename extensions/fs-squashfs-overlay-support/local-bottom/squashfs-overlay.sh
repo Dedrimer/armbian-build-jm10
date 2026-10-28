@@ -424,6 +424,27 @@ main() {
 		}
 	fi
 
+	# --- keep /boot on the real ext4 partition -----------------------------
+	# u-boot loads Image, uInitrd, dtb/ and armbianEnv.txt straight from this
+	# partition, but the overlay would otherwise present the /boot that was
+	# packed into the squashfs at build time. Anything written to /boot in the
+	# running system -- a kernel or initramfs from apt, the randomised MAC --
+	# would land in the upper and never be seen by u-boot: updates would
+	# silently not take effect.
+	#
+	# Bind the underlay's /boot over the overlay's, so /boot is always the one
+	# filesystem u-boot reads. The bind has a different st_dev, so run-init's
+	# nuke_dir() leaves it alone and the move to the new root keeps it.
+	# Failure here is not fatal: the system still boots, it just keeps the
+	# split /boot, so warn and continue.
+	mkdir -p /run/underlay-root
+	if mount -o bind "${rootmnt}" /run/underlay-root 2> /dev/null; then
+		underlay_root_bound="yes"
+	else
+		underlay_root_bound="no"
+		warn "could not bind the underlay; /boot will not be shared with u-boot"
+	fi
+
 	# --- stack it ---------------------------------------------------------
 	lower_path="/run/lower"
 	[ -n "${loopdev}" ] || lower_path="/run/underlay"
@@ -439,6 +460,15 @@ main() {
 		umount /run/overlay-upper 2> /dev/null || true
 		fallback_to_writable_underlay
 		return 0
+	fi
+
+	# Put the real /boot back on top, now that the overlay owns ${rootmnt}.
+	if [ "${underlay_root_bound}" = "yes" ]; then
+		if mount -o bind /run/underlay-root/boot "${rootmnt}/boot" 2> /dev/null; then
+			log "/boot is the ext4 partition (u-boot reads the same files)"
+		else
+			warn "could not bind the underlay /boot; kernel updates will not reach u-boot"
+		fi
 	fi
 
 	# Diagnostics for the running system. Written into the upper so they

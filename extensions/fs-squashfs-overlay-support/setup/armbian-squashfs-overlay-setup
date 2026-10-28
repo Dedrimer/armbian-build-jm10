@@ -228,8 +228,11 @@ main() {
 
 	local choice picked="" picked_size=""
 	while :; do
-		printf 'Enter a number, or "q" to keep the plain ext4 root: '
-		read -r choice || choice="q"
+		printf 'Enter a number, or "q" to keep the plain ext4 root (120s): '
+		# Timed read: an unattended reboot must not sit here forever. No answer
+		# means "leave the system alone", which is also what a headless board
+		# needs -- armbian-firstrun then runs on the plain ext4 root.
+		read -r -t 120 choice || choice="q"
 		case "${choice}" in
 			q | Q | quit | exit) break ;;
 			'' | *[!0-9]*) warn "enter a number from the list"; continue ;;
@@ -258,8 +261,8 @@ main() {
 	say "##################################################################"
 	blank
 	local confirm=""
-	printf 'Type the disk name without /dev/ (i.e. "%s") to continue: ' "${picked}"
-	read -r confirm || confirm=""
+	printf 'Type the disk name without /dev/ (i.e. "%s") to continue (120s): ' "${picked}"
+	read -r -t 120 confirm || confirm=""
 	if [ "${confirm}" != "${picked}" ]; then
 		blank
 		say "Cancelled; nothing was written. Keeping the plain ext4 root."

@@ -607,11 +607,35 @@ Type the disk name without /dev/ (i.e. "sda") to continue:
 marker 的分区 → 按名字试 `SQUASHFS_OVERLAY_FALLBACK_DISK`（默认 `/dev/sda`，本机
 单盘位 M.2/NGFF 的枚举名；SATA PM 卡拆成多路的情况暂不支持）。这三步都**只认领
 已有 marker 的文件系统，绝不格式化**。
-marker 由 `format_partition()` 在 `mke2fs` 成功后立刻写入，因此下次启动会重新
-认领这块盘，而不是再次初始化、丢掉期间写入的数据。
+### 日常使用与重启
 
-指定 `SQUASHFS_OVERLAY_DISK` 也**不会**绕过该检查：非空白且无有效 marker 的盘
-会被拒绝并提示手动处理，避免变量写错把有数据的盘清掉。
+**`/boot` 用的是真实 ext4 分区。** 启动时脚本把 underlay 的 `/boot` 绑定覆盖到
+overlay 的 `/boot` 上。原因：u-boot 是从 ext4 分区直接读 `Image`、`uInitrd`、
+`dtb/`、`armbianEnv.txt` 的，如果运行时的 `/boot` 是 squashfs 里那份，`apt` 升级
+内核/initramfs、或 `armbian-firstrun` 改 MAC 都会写进 overlay 上层，u-boot 永远
+看不到——更新会"静默不生效"。绑定之后两边是同一份文件，`apt upgrade` 换内核能正常
+生效。
+
+**重启时不会重复询问。** `armbian-squashfs-overlay-setup.service` 每次启动都会被
+拉起，但：
+
+| 情况 | 行为 |
+| --- | --- |
+| overlay 已生效 | `findmnt /` 是 overlay，立刻退出（毫秒级，不占控制台） |
+| 已做过选择（`/boot/armbian/overlay.setup` 存在） | 立刻退出，不再询问 |
+| 选过盘但这块盘没插 | 不重新询问；本次退回可写 ext4 根，插回盘下次启动自动恢复 overlay |
+| 从未选择过 | 才进入交互提示 |
+
+unit **故意不写 `Conflicts=`**：它每次启动都会运行，若与 getty 冲突会让控制台整个
+启动过程都没有登录提示。只用 `tty-force` 在脚本运行期间占用 `/dev/console`。
+
+**无人值守重启不会卡住**：两个输入提示各有 120 秒超时，没输入就按"保持 ext4 根"
+继续，`armbian-firstrun` 照常往下跑。
+
+想**重新选择**盘：删掉 `/boot/armbian/overlay.setup`，下次启动会重新提示。
+
+指定 `SQUASHFS_OVERLAY_DISK` 也**不会**绕过 marker 检查：非空白且无有效 marker 的盘
+会被拒绝，避免变量写错把有数据的盘清掉。
 
 可用旋钮（均可省略；内核 cmdline 里的 `squashfs_overlay_*=...` 优先级最高）：
 

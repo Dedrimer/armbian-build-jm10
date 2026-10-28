@@ -2,28 +2,31 @@
 #
 # Runs before the normal Armbian first-boot tasks, so the operator picks the
 # overlay disk (and sees the warning) before anything else writes to the root.
-# Takes over the console because the choice must be made by a human.
+# It needs the console because the choice must be made by a human.
 #
-# The service stays enabled; the script exits immediately once the decision is
-# recorded in /boot/armbian/overlay.setup or once the overlay is already active.
+# Deliberately no Conflicts= against the getty units: the service starts on every
+# boot and exits within milliseconds once the choice is recorded, and a Conflicts
+# would stop the console getty for the whole boot, leaving no login prompt. Take
+# the console over for as long as the script runs instead (tty-force).
+#
+# tty-force plus the timeouts in the script keep an unattended reboot from
+# blocking: with no answer the prompt gives up and the system continues on the
+# plain ext4 root.
 
 [Unit]
 Description=Armbian SquashFS overlay disk setup
-Documentation=file:/usr/share/doc/armbian/README.squashfs-overlay
 Before=armbian-firstrun.service armbian-firstlogin.service
 After=local-fs.target
-Conflicts=getty@tty1.service serial-getty@ttyFIQ0.service
 
 [Service]
 Type=oneshot
-RemainAfterExit=yes
 StandardInput=tty-force
 StandardOutput=tty
 TTYPath=/dev/console
 TTYReset=yes
 TTYVHangup=yes
 ExecStart=/usr/lib/armbian/armbian-squashfs-overlay-setup start
-TimeoutStartSec=30min
+TimeoutStartSec=10min
 
 [Install]
 WantedBy=multi-user.target
