@@ -107,6 +107,39 @@ function extension_prepare_config__prepare_squashfs_overlay() {
 	EXTRA_IMAGE_SUFFIXES+=("-squashfs")
 }
 
+# The underlay partition carries the full ext4 rootfs tree AND the squashfs
+# packed from it: the tree is what boots when no external disk is found, and the
+# squashfs is the lower layer when one is. The framework's default overhead
+# (1.30x for CLI) only covers the tree, so packing runs the partition out of
+# space and mksquashfs dies with "No space left on device" after the entire
+# image has already been built.
+#
+# Reserve room for the packed copy up front. The reserve is added before the
+# framework's own multiplier, so it grows with it: the partition ends up at
+# (rootfs + reserve) * 1.30, and the space left after the tree is written is
+# about 1.08 * rootfs - 16 MiB. Reserving 0.6x of the rootfs therefore covers
+# even a completely incompressible rootfs -- the squashfs can never be larger
+# than its input -- so the pack cannot run out of space whatever the media.
+function prepare_image_size__squashfs_overlay_reserve() {
+	if [[ "${ROOTFS_TYPE}" != "squashfs-overlay" ]]; then
+		return 0
+	fi
+
+	local reserve_mib="${SQUASHFS_OVERLAY_RESERVE_MIB:-}"
+	if [[ -z "${reserve_mib}" ]]; then
+		reserve_mib=$((rootfs_size * 6 / 10))
+		[[ "${reserve_mib}" -lt 768 ]] && reserve_mib=768
+	elif ! [[ "${reserve_mib}" =~ ^[0-9]+$ ]] || [[ "${reserve_mib}" -lt 1 ]]; then
+		exit_with_error "SQUASHFS_OVERLAY_RESERVE_MIB must be a positive integer" \
+			"SQUASHFS_OVERLAY_RESERVE_MIB=${reserve_mib}"
+	fi
+
+	EXTRA_ROOTFS_MIB_SIZE=$((${EXTRA_ROOTFS_MIB_SIZE:-0} + reserve_mib))
+	display_alert "Extension: ${EXTENSION}: reserving space for the packed rootfs" \
+		"+${reserve_mib} MiB (rootfs ${rootfs_size} MiB)" "info"
+	return 0
+}
+
 # Both filesystems must be built-in (=y), not modules:
 #   * the squashfs lower is mounted by the initramfs before / exists, and
 #   * OverlayFS must already be present for the very first mount of /
