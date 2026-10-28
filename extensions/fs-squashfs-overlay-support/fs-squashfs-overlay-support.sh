@@ -220,18 +220,66 @@ function pre_customize_image__install_squashfs_overlay_initramfs() {
 	return 0
 }
 
-# Pack the finished rootfs into /boot/armbian/rootfs.squashfs while it is still
-# mounted at ${MOUNT} (loop ${LOOP}).
+# Boot-correct the image, then pack the rootfs into a squashfs.
+#
+# Both steps run in pre_umount_final_image, while the image is still mounted at
+# ${MOUNT} and BEFORE the archive is built, so the corrected files land both on
+# the ext4 partition (where u-boot reads armbianEnv.txt) and inside the squashfs.
+#
+# Doing the patching in post_umount_final_image instead only rewrites ${SDCARD},
+# the build-time source directory, which is never copied into the image again:
+# the produced image kept the untouched fstab and had no armbian_overlay=1, so
+# the stack would never have been entered at boot.
 #
 # The squashfs is built from the mounted image, not from ${SDCARD}, so that
 # everything the image stage produced is inside it: the kernel and dtb under
-# /boot, the initrd, boot.scr/armbianEnv.txt, the finalized /etc/fstab, and the
+# /boot, the initrd, boot.scr/armbianEnv.txt, the corrected /etc/fstab, and the
 # whole rootfs rsynced in by create_image_from_sdcard_rootfs. Pseudo-filesystems
 # are excluded the same way image-output-iso.sh does, so their mount points
 # survive as empty directories.
 function pre_umount_final_image__squashfs_overlay_pack() {
 	if [[ "${ROOTFS_TYPE}" != "squashfs-overlay" ]]; then
 		return 0
+	fi
+
+	# The root is the overlay stack, not this filesystem: an active fstab entry
+	# would have systemd remount / per its options against the underlying ext4.
+	# The initramfs mounts the underlay and stacks the overlay before systemd
+	# starts, so nothing needs the entry.
+	#
+	# Plain `sed -i`, not run_host_command_logged: that helper rejoins "$*" and
+	# re-parses it through `bash -c`, which splits an unquoted s|...|...|g
+	# expression on its `|` delimiters.
+	local fstab="${MOUNT}/etc/fstab"
+	if [[ -f "${fstab}" ]]; then
+		display_alert "Extension: ${EXTENSION}: Neutralizing root fstab entry" "/etc/fstab" "info"
+		sed -i -e 's|^[^#[:space:]][^[:space:]]*[[:space:]]/[[:space:]].*|# / is a SquashFS+OverlayFS root, mounted by the initramfs|' "${fstab}"
+	fi
+
+	# rootfstype names the underlay, not the stack: the initramfs mounts the
+	# underlay to reach /boot, and the overlay is stacked afterwards in
+	# local-bottom. prepare_partitions already wrote the resolved value; this is
+	# a belt-and-braces rewrite in case an earlier stage wrote the raw stack
+	# name, which is not a mountable filesystem.
+	local env_file="${MOUNT}/boot/armbianEnv.txt"
+	if [[ ! -f "${env_file}" ]]; then
+		exit_with_error "fs-squashfs-overlay-support: no armbianEnv.txt in the image" "${MOUNT}/boot"
+	fi
+
+	display_alert "Extension: ${EXTENSION}: Setting squashfs-overlay boot args" "armbianEnv.txt" "info"
+	if grep -q '^rootfstype=' "${env_file}"; then
+		sed -i -e "s|^rootfstype=.*|rootfstype=${ROOTFS_UNDERLAY_TYPE}|" "${env_file}"
+	else
+		echo "rootfstype=${ROOTFS_UNDERLAY_TYPE}" >> "${env_file}"
+	fi
+
+	# armbian_overlay=1 is the initramfs script's opt-in. Without it the image
+	# boots exactly like a stock one, off the read-only underlay, and the packed
+	# squashfs is never used.
+	if ! grep -q '^extraargs=' "${env_file}"; then
+		echo "extraargs=armbian_overlay=1" >> "${env_file}"
+	elif ! grep -q 'armbian_overlay=1' "${env_file}"; then
+		sed -i -e 's|^extraargs=|extraargs=armbian_overlay=1 |' "${env_file}"
 	fi
 
 	local squashfs_dir="${MOUNT}/boot/armbian"
@@ -261,9 +309,8 @@ function pre_umount_final_image__squashfs_overlay_pack() {
 
 	# The output is written straight into the tree being walked, and excluded
 	# from the archive by the `boot/armbian/rootfs.squashfs` pattern below, so
-	# mksquashfs cannot archive a growing copy of itself. Verified: the finished
-	# archive contains 0 entries for that path. Writing it elsewhere and moving
-	# it in afterwards would copy the whole image across filesystems for nothing.
+	# mksquashfs cannot archive a growing copy of itself. Verified on a real
+	# build: the finished archive contains 0 entries for that path.
 	declare -a cmd
 	cmd=(mksquashfs "${MOUNT}" "${squashfs_dir}/rootfs.squashfs"
 		-noappend -comp "${SQUASHFS_COMPRESSION}" -no-progress -wildcards
@@ -282,58 +329,5 @@ function pre_umount_final_image__squashfs_overlay_pack() {
 		exit_with_error "fs-squashfs-overlay-support: the squashfs archived itself" "check the exclude patterns"
 	fi
 	display_alert "Extension: ${EXTENSION}: Rootfs squashfs ready" "$(du -h "${squashfs_dir}/rootfs.squashfs" | cut -f1)" "ext"
-	return 0
-}
-
-# Make the image boot the overlay stack instead of the underlay.
-#
-# Runs in post_umount_final_image, i.e. after prepare_partitions() has written
-# rootdev/rootfstype into armbianEnv.txt and the boot script, so the values are
-# corrected rather than overwritten by a later stage.
-function post_umount_final_image__squashfs_overlay_boot_args() {
-	if [[ "${ROOTFS_TYPE}" != "squashfs-overlay" ]]; then
-		return 0
-	fi
-
-	local env_file="${SDCARD}/boot/armbianEnv.txt"
-
-	# The underlay must not be mounted read-write by systemd: it holds a
-	# read-only squashfs, and a rw mount would make the root look writable.
-	# initramfs-tools' mountroot() already ran by the time the overlay is
-	# stacked, so systemd must not try again either.
-	local fstab="${SDCARD}/etc/fstab"
-	if [[ -f "${fstab}" ]]; then
-		display_alert "Extension: ${EXTENSION}: Neutralizing root fstab entry" "/etc/fstab" "info"
-		run_host_command_logged sed -i \
-			-e "'s|^[^#[:space:]][^[:space:]]*[[:space:]]/[[:space:]].*|# / is a SquashFS+OverlayFS root, mounted by the initramfs|'" \
-			"${fstab}"
-	fi
-
-	if [[ -f "${env_file}" ]]; then
-		display_alert "Extension: ${EXTENSION}: Setting squashfs-overlay boot args" "armbianEnv.txt" "info"
-
-		# rootfstype names the underlay, not the stack: the initramfs mounts the
-		# underlay to reach /boot, and the overlay is stacked afterwards in
-		# local-bottom. Telling the kernel `overlayfs` here would make mountroot()
-		# fail before the squashfs is even reachable. prepare_partitions already
-		# wrote the resolved value; this is a belt-and-braces rewrite in case an
-		# earlier stage wrote the raw stack name.
-		if grep -q '^rootfstype=' "${env_file}"; then
-			run_host_command_logged sed -i -e "'s|^rootfstype=.*|rootfstype=${ROOTFS_UNDERLAY_TYPE}|'" "${env_file}"
-		else
-			echo "rootfstype=${ROOTFS_UNDERLAY_TYPE}" >> "${env_file}"
-		fi
-
-		# armbian_overlay=1 is the script's opt-in. Without it the image boots
-		# exactly like a stock one, off the read-only underlay.
-		if ! grep -q '^extraargs=' "${env_file}"; then
-			echo "extraargs=armbian_overlay=1" >> "${env_file}"
-		elif ! grep -q 'armbian_overlay=1' "${env_file}"; then
-			run_host_command_logged sed -i -e "'s|^extraargs=|extraargs=armbian_overlay=1 |'" "${env_file}"
-		fi
-	else
-		display_alert "Extension: ${EXTENSION}: no armbianEnv.txt to patch" "${SDCARD}/boot" "wrn"
-	fi
-
 	return 0
 }
