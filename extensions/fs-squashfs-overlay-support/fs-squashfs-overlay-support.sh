@@ -51,8 +51,10 @@
 
 # The underlay is a real filesystem the host must mount, and the one the image
 # actually contains. squashfs-overlay is a *stack*, not an mkfs target, so
-# prepare_partitions must not try to run `mkfs.squashfs-overlay`.
-declare -g ROOTFS_MKFS_TYPE="ext4"
+# prepare_partitions must not try to run `mkfs.squashfs-overlay` -- it resolves
+# ROOTFS_TYPE through this variable and uses the result for every mkfs / mount /
+# fstab lookup.
+declare -g ROOTFS_UNDERLAY_TYPE="ext4"
 
 # squashfs-tools is needed on the build host to pack the lower.
 function add_host_dependencies__add_squashfs_overlay_tooling() {
@@ -277,14 +279,16 @@ function post_umount_final_image__squashfs_overlay_boot_args() {
 	if [[ -f "${env_file}" ]]; then
 		display_alert "Extension: ${EXTENSION}: Setting squashfs-overlay boot args" "armbianEnv.txt" "info"
 
-		# rootfstype stays ext4: the initramfs mounts the underlay to reach
-		# /boot, and the overlay is stacked afterwards in local-bottom. Telling
-		# the kernel `overlayfs` here would make mountroot() fail before the
-		# squashfs is even reachable.
+		# rootfstype names the underlay, not the stack: the initramfs mounts the
+		# underlay to reach /boot, and the overlay is stacked afterwards in
+		# local-bottom. Telling the kernel `overlayfs` here would make mountroot()
+		# fail before the squashfs is even reachable. prepare_partitions already
+		# wrote the resolved value; this is a belt-and-braces rewrite in case an
+		# earlier stage wrote the raw stack name.
 		if grep -q '^rootfstype=' "${env_file}"; then
-			run_host_command_logged sed -i -e "'s|^rootfstype=.*|rootfstype=ext4|'" "${env_file}"
+			run_host_command_logged sed -i -e "'s|^rootfstype=.*|rootfstype=${ROOTFS_UNDERLAY_TYPE}|'" "${env_file}"
 		else
-			echo "rootfstype=ext4" >> "${env_file}"
+			echo "rootfstype=${ROOTFS_UNDERLAY_TYPE}" >> "${env_file}"
 		fi
 
 		# armbian_overlay=1 is the script's opt-in. Without it the image boots

@@ -80,9 +80,13 @@ function install_distribution_agnostic() {
 	[[ -z $ROOTFS_TYPE ]] && exit_with_error "ROOTFS_TYPE not set" "install_distribution_agnostic"
 
 	# add dummy fstab entry to make mkinitramfs happy
-	echo "/dev/mmcblk0p1 / $ROOTFS_TYPE defaults 0 1" >> "${SDCARD}"/etc/fstab
+	# ROOTFS_TYPE can name a *stack* (squashfs-overlay) rather than a filesystem;
+	# an fstab type field of "squashfs-overlay" is not a mountable filesystem and
+	# makes systemd-fsck fail at boot. Use the underlay the extension declares.
+	local rootfs_fstab_type="${ROOTFS_UNDERLAY_TYPE:-$ROOTFS_TYPE}"
+	echo "/dev/mmcblk0p1 / $rootfs_fstab_type defaults 0 1" >> "${SDCARD}"/etc/fstab
 	# required for initramfs-tools-core on Stretch since it ignores the / fstab entry
-	echo "/dev/mmcblk0p2 /usr $ROOTFS_TYPE defaults 0 2" >> "${SDCARD}"/etc/fstab
+	echo "/dev/mmcblk0p2 /usr $rootfs_fstab_type defaults 0 2" >> "${SDCARD}"/etc/fstab
 
 	# create modules file
 	local modules=MODULES_${BRANCH^^} # BRANCH, uppercase
@@ -549,7 +553,9 @@ function install_distribution_agnostic() {
 
 	# to prevent creating swap file on NFS (needs specific kernel options)
 	# and f2fs/btrfs (not recommended or needs specific kernel options)
-	[[ $ROOTFS_TYPE != ext4 ]] && touch "${SDCARD}"/var/swap
+	# A stack (squashfs-overlay) has a real ext4 underlay, so it is fine; compare
+	# against the underlay rather than the stack name.
+	[[ "${ROOTFS_UNDERLAY_TYPE:-$ROOTFS_TYPE}" != ext4 ]] && touch "${SDCARD}"/var/swap
 
 	# install initial asound.state if defined
 	mkdir -p "${SDCARD}"/var/lib/alsa/

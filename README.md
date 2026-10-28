@@ -465,6 +465,11 @@ LBA 0 写入），再把完整 Armbian 镜像烧到外置 USB2 盘或 mSATA，�
   —— 默认 initramfs 里**没有**这两个工具，不放就无从初始化空白外置盘。
 - 镜像名加 `-squashfs` 后缀；`extraargs` 注入 `armbian_overlay=1` 作为
   运行时开关，`/etc/fstab` 的 `/` 条目改为注释（由 initramfs 挂载）。
+- `squashfs-overlay` 是**栈**而不是文件系统，所以框架分区阶段通过
+  `ROOTFS_UNDERLAY_TYPE` 把它解析成真正的底层文件系统（`ext4`）：
+  `mkfs`、挂载、`fstab`、`rootfstype` 全部用解析后的值。少了这一层，
+  `mkfs[squashfs-overlay]` 为空，会拼出字面量 `mkfs. /dev/loop0p1`，
+  以 exit 127 挂掉——而那时构建已经跑完了全部昂贵步骤。
 
 启动流程（`extensions/fs-squashfs-overlay-support/local-bottom/
 squashfs-overlay.sh`，位于 `local-bottom` 的原因见文件头注释）：

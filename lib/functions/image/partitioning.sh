@@ -101,6 +101,25 @@ function prepare_partitions() {
 	ROOT_FS_LABEL="${ROOT_FS_LABEL:-armbi_root}"
 	BOOT_FS_LABEL="${BOOT_FS_LABEL:-armbi_boot}"
 
+	# A ROOTFS_TYPE can name a *stack* rather than a filesystem: squashfs-overlay
+	# is a read-only SquashFS lower plus an OverlayFS upper, assembled by the
+	# fs-squashfs-overlay-support extension after the rootfs is complete. The
+	# partition the framework creates, formats and mounts here is the underlay,
+	# which is a real filesystem. Resolve the stack to that filesystem once and
+	# use it for every mkfs/mount/fstab lookup below, so the tables need no
+	# squashfs-overlay entry and the arrays stay one-key-per-real-filesystem.
+	#
+	# An extension that introduces a new stack must publish the underlay type in
+	# ROOTFS_UNDERLAY_TYPE; anything unknown falls through to the literal
+	# ROOTFS_TYPE. Note this is only a rename -- the guard that rejects an
+	# unresolvable type lives inside the `rootpart` block, because `nfs` has no
+	# mkfs entry on purpose (it never formats a partition).
+	local rootfs_fs_type="${ROOTFS_TYPE}"
+	if [[ -n "${ROOTFS_UNDERLAY_TYPE}" ]]; then
+		display_alert "Resolving rootfs stack" "${ROOTFS_TYPE} -> underlay ${ROOTFS_UNDERLAY_TYPE}" "info"
+		rootfs_fs_type="${ROOTFS_UNDERLAY_TYPE}"
+	fi
+
 	call_extension_method "pre_prepare_partitions" "prepare_partitions_custom" <<- 'PRE_PREPARE_PARTITIONS'
 		*allow custom options for mkfs*
 		Good time to change stuff like mkfs opts, types etc.
@@ -310,8 +329,15 @@ function prepare_partitions() {
 		PREPARE_ROOT_DEVICE
 
 		check_loop_device "$rootdevice"
+		# Refuse to build a literal `mkfs.` command: an unknown ROOTFS_TYPE (or a
+		# stack whose extension never published ROOTFS_UNDERLAY_TYPE) used to
+		# expand to `mkfs. /dev/loop0p1` and die with exit 127 long after the
+		# build had done all the expensive work.
+		if [[ -z "${mkfs[$rootfs_fs_type]}" ]]; then
+			exit_with_error "Root filesystem '${ROOTFS_TYPE}' has no mkfs implementation" \
+				"resolved to '${rootfs_fs_type}'; set ROOTFS_UNDERLAY_TYPE to a supported filesystem"
+		fi
 		display_alert "Creating rootfs" "$ROOTFS_TYPE on $rootdevice"
-		run_host_command_logged mkfs.${mkfs[$ROOTFS_TYPE]} ${mkopts[$ROOTFS_TYPE]} ${mkopts_label[$ROOTFS_TYPE]:+${mkopts_label[$ROOTFS_TYPE]}"$ROOT_FS_LABEL"} "${rootdevice}"
 
 		#
 		# BEGIN: Options for specific filesystems
@@ -373,10 +399,10 @@ function prepare_partitions() {
 			run_host_command_logged umount "$rootdevice"
 			display_alert "Remounting rootfs" "$rootdevice (UUID=${ROOT_PART_UUID})"
 			# shellcheck disable=SC2086 # fscreateopt must word-split ("-o" and "compress-force=..." as two args) or be empty
-			run_host_command_logged mount -odefaults${mountopts[$ROOTFS_TYPE]} ${fscreateopt} "$rootdevice" "$MOUNT"/
+			run_host_command_logged mount -odefaults${mountopts[$rootfs_fs_type]} ${fscreateopt} "$rootdevice" "$MOUNT"/
 		fi
 		rootfs="UUID=$(blkid -s UUID -o value "$rootdevice")"
-		echo "$rootfs / ${mkfs[$ROOTFS_TYPE]} defaults${mountopts[$ROOTFS_TYPE]} 0 1" >> "${SDCARD}/etc/fstab"
+		echo "$rootfs / ${mkfs[$rootfs_fs_type]} defaults${mountopts[$rootfs_fs_type]} 0 1" >> "${SDCARD}/etc/fstab"
 		if [[ $ROOTFS_TYPE == btrfs ]]; then
 			call_extension_method "btrfs_root_add_subvolumes_fstab" <<- 'BTRFS_ROOT_ADD_SUBVOLUMES_FSTAB'
 				run_host_command_logged mkdir -p $MOUNT/home
@@ -450,6 +476,9 @@ function prepare_partitions() {
 	FORMAT_PARTITIONS
 
 	# stage: adjust boot script or boot environment
+	# rootfstype names a mountable filesystem, so it uses the resolved underlay:
+	# for a stack (squashfs-overlay) the initramfs mounts the underlay first to
+	# reach /boot and stacks the rest afterwards.
 	if [[ -f $SDCARD/boot/armbianEnv.txt ]]; then
 		display_alert "Found armbianEnv.txt" "${SDCARD}/boot/armbianEnv.txt" "debug"
 		if [[ $CRYPTROOT_ENABLE == yes ]]; then
@@ -457,20 +486,19 @@ function prepare_partitions() {
 		else
 			echo "rootdev=$rootfs" >> "${SDCARD}/boot/armbianEnv.txt"
 		fi
-		echo "rootfstype=$ROOTFS_TYPE" >> "${SDCARD}/boot/armbianEnv.txt"
+		echo "rootfstype=$rootfs_fs_type" >> "${SDCARD}/boot/armbianEnv.txt"
 	elif [[ $rootpart != 1 ]] && [[ $SRC_EXTLINUX != yes ]]; then
-		echo "rootfstype=$ROOTFS_TYPE" >> "${SDCARD}/boot/armbianEnv.txt"
+		echo "rootfstype=$rootfs_fs_type" >> "${SDCARD}/boot/armbianEnv.txt"
 	elif [[ $rootpart != 1 && $SRC_EXTLINUX != yes && -f "${SDCARD}/boot/${bootscript_dst}" ]]; then
 		local bootscript_dst=${BOOTSCRIPT##*:}
 		sed -i 's/mmcblk0p1/mmcblk0p2/' "${SDCARD}/boot/${bootscript_dst}"
-		sed -i -e "s/rootfstype=ext4/rootfstype=$ROOTFS_TYPE/" \
-			-e "s/rootfstype \"ext4\"/rootfstype \"$ROOTFS_TYPE\"/" "${SDCARD}/boot/${bootscript_dst}"
+		sed -i -e "s/rootfstype=ext4/rootfstype=$rootfs_fs_type/" -e "s/rootfstype \"ext4\"/rootfstype \"$rootfs_fs_type\"/" "${SDCARD}/boot/${bootscript_dst}"
 	fi
 
 	# if we have boot.ini = remove armbianEnv.txt and add UUID there if enabled
 	if [[ -f $SDCARD/boot/boot.ini ]]; then
 		display_alert "Found boot.ini" "${SDCARD}/boot/boot.ini" "debug"
-		sed -i -e "s/rootfstype \"ext4\"/rootfstype \"$ROOTFS_TYPE\"/" "${SDCARD}/boot/boot.ini"
+		sed -i -e "s/rootfstype \"ext4\"/rootfstype \"$rootfs_fs_type\"/" "${SDCARD}/boot/boot.ini"
 		if [[ $CRYPTROOT_ENABLE == yes ]]; then
 			rootpart="UUID=${physical_root_part_uuid}"
 			sed -i 's#^setenv rootdev .*#setenv rootdev "/dev/mapper/'$CRYPTROOT_MAPPER' cryptdevice='$rootpart':'$CRYPTROOT_MAPPER'"#' "${SDCARD}/boot/boot.ini"
