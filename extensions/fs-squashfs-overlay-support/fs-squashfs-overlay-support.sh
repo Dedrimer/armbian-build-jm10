@@ -140,11 +140,17 @@ function prepare_image_size__squashfs_overlay_reserve() {
 	return 0
 }
 
-# Both filesystems must be built-in (=y), not modules:
-#   * the squashfs lower is mounted by the initramfs before / exists, and
-#   * OverlayFS must already be present for the very first mount of /
-# A module would need a root filesystem to be loaded from, which is what we are
-# in the middle of creating.
+# Both filesystems must be usable before / exists:
+#   * the squashfs lower is mounted by the initramfs, and
+#   * OverlayFS must be present for the very first mount of /
+# SquashFS is built in (=y) here. OverlayFS is left as the vendor's =m and is
+# satisfied a different way: the module is shipped inside the initramfs and
+# loaded by initramfs-tools' load_modules() (which modprobes every entry of
+# /conf/modules, written to list overlay below). Verified on a real image:
+# overlay.ko is in the initrd, /conf/modules lists it, and scripts/functions
+# modprobes it before local-bottom runs. Declaring OVERLAY_FS in opts_y as well
+# is harmless but was observed not to change the built value on this vendor
+# tree, so the initramfs route is what actually guarantees availability.
 #
 # These are declared (not written into .config) for the same reason the JM10 DSA
 # hook documents: custom_kernel_config runs after armbian_kernel_config, both
