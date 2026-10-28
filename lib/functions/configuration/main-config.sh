@@ -219,7 +219,17 @@ function do_main_configuration() {
 	# Since we are having too many options for mirror management,
 	# then here is yet another mirror related option.
 	# Respecting user's override in case a mirror is unreachable.
-	case $REGIONAL_MIRROR in
+	#
+	# This build defaults to the Chinese mirrors: the board is built in China and
+	# every upstream source (deb.debian.org, archive.ubuntu.com, apt.armbian.com,
+	# kernel.googlesource.com, github.com, ghcr.io) is slow or unreachable from
+	# there, so the default is what works out of the box.
+	#
+	# Pass REGIONAL_MIRROR=none (also accepted: global, upstream) to go back to
+	# the upstream sources. This is the master switch: it flips every mirror at
+	# once, so the individual MIRROR variables stay consistent instead of ending
+	# up half-China and half-upstream.
+	case "${REGIONAL_MIRROR:-china}" in
 		china)
 			[[ -z $USE_MAINLINE_GOOGLE_MIRROR ]] && [[ -z $MAINLINE_MIRROR ]] && MAINLINE_MIRROR=tuna
 			[[ -z $USE_GITHUB_UBOOT_MIRROR ]] && [[ -z $UBOOT_MIRROR ]] && UBOOT_MIRROR=gitee
@@ -227,8 +237,15 @@ function do_main_configuration() {
 			[[ -z $DOWNLOAD_MIRROR ]] && DOWNLOAD_MIRROR=china
 			[[ -z $GHCR_MIRROR ]] && GHCR_MIRROR=nju
 			;;
-		*) ;;
-
+		none | global | upstream)
+			# Explicit opt-out. Leave every mirror at its upstream default; the
+			# blocks below still honour a specific override such as
+			# DOWNLOAD_MIRROR=bfsu or MAINLINE_MIRROR=tuna.
+			display_alert "Using upstream mirrors" "REGIONAL_MIRROR=${REGIONAL_MIRROR}" "info"
+			;;
+		*)
+			display_alert "Unknown REGIONAL_MIRROR" "${REGIONAL_MIRROR} (expected: china, none)" "wrn"
+			;;
 	esac
 
 	# Defaults... # @TODO: why?

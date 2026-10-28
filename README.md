@@ -20,6 +20,32 @@ JM10 的板卡入口是 [`config/boards/yjh-jm10-3588.csc`](config/boards/yjh-jm
 
 不要用 `sudo ./compile.sh` 启动构建；构建脚本会在需要时调用 sudo。
 
+## 镜像源
+
+构建默认使用**国内镜像源**，因为板子在国内构建，上游源（`deb.debian.org`、
+`archive.ubuntu.com`、`apt.armbian.com`、`kernel.googlesource.com`、
+`github.com`、`ghcr.io`）在国内又慢又常连不上。默认即开箱可用，不需要任何参数。
+
+| 源 | 默认（国内） | `REGIONAL_MIRROR=none` |
+| --- | --- | --- |
+| Debian / Debian-security | `mirrors.tuna.tsinghua.edu.cn` | `deb.debian.org` / `security.debian.org` |
+| Ubuntu / Ubuntu-ports | `mirrors.tuna.tsinghua.edu.cn` | `archive.ubuntu.com` / `ports.ubuntu.com` |
+| Armbian apt | `mirrors.tuna.tsinghua.edu.cn/armbian` | `apt.armbian.com` |
+| Linux / firmware git | `mirrors.tuna.tsinghua.edu.cn/git` | `git.kernel.org` |
+| 内核、U-Boot git clone | ghproxy 代理 | `github.com` |
+| ghcr.io | 南京大学代理 | `ghcr.io` |
+
+需要上游源时显式关掉：
+
+```bash
+./compile.sh BOARD=yjh-jm10-3588 ... REGIONAL_MIRROR=none
+```
+
+`REGIONAL_MIRROR` 是**总开关**，一次切换所有源，避免出现一半国内一半上游、
+国内镜像上没有对应文件的情况。个别源仍可单独覆盖，例如
+`DOWNLOAD_MIRROR=bfsu` 换成北外镜像（`DEBIAN_MIRROR`、`UBUNTU_MIRROR`、
+`armbian_mirror` 随之切换），或 `MAINLINE_MIRROR=tuna` 只换内核 git 源。
+
 ## 快速构建
 
 进入仓库根目录后执行：
@@ -65,6 +91,7 @@ JM10 的板卡入口是 [`config/boards/yjh-jm10-3588.csc`](config/boards/yjh-jm
 | `JM10_NET_BRIDGE_GATEWAY` | 空 | PVE 网桥网关，如 `192.168.9.1`。可留空 |
 | `JM10_NET_BRIDGE_DNS` | 空 | PVE 网桥 DNS，如 `192.168.9.101`。可留空 |
 | `ROOTFS_TYPE` | `ext4` | 设为 `squashfs-overlay` 后构建 SquashFS 只读根 + 外置盘 OverlayFS 可写层（见下文） |
+| `REGIONAL_MIRROR` | `china` | 镜像源总开关。默认走国内镜像；设为 `none` 改用上游源（见下文） |
 
 `JM10_DSA_88E6390` 默认是 `no`。普通单板构建无需额外设置。
 
