@@ -937,6 +937,10 @@ source "${SRC}"/lib/functions/logging/logging.sh
 #set -o nounset   ## set -u : exit the script if you try to use an uninitialised variable - one day will be enabled
 set -o errtrace # trace ERR through - enabled
 set -o errexit  ## set -e : exit the script if any statement returns a non-true return value - enabled
+### lib/functions/rootfs/apt-update-mirror.sh
+# shellcheck source=lib/functions/rootfs/apt-update-mirror.sh
+source "${SRC}"/lib/functions/rootfs/apt-update-mirror.sh
+
 ### lib/functions/logging/runners.sh
 # shellcheck source=lib/functions/logging/runners.sh
 source "${SRC}"/lib/functions/logging/runners.sh

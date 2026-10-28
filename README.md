@@ -20,6 +20,28 @@ JM10 的板卡入口是 [`config/boards/yjh-jm10-3588.csc`](config/boards/yjh-jm
 
 不要用 `sudo ./compile.sh` 启动构建；构建脚本会在需要时调用 sudo。
 
+## apt update 镜像源
+
+在 QEMU 模拟 arm64 的 chroot 里执行 `apt-get update` 时，临时把 chroot 内的
+apt 源指向清华镜像，**只影响这一步**。原因是这一步要从网络拉取软件包索引，
+在国内访问上游源慢到能拖垮整个构建。
+
+不改的东西：
+
+- git clone（内核、U-Boot 等）仍走原配置的地址
+- 最终镜像里的 apt 源**保持原样**——更新前备份、更新后逐字节还原，
+  镜像不会带着镜像源地址出厂
+- tarball、ORAS 等其它下载
+
+原理是替换 `${SDCARD}/etc/apt/sources.list.d/` 下源文件里 `URIs:` 行的主机名，
+scheme、suites、components 全部保持原样，不重新拼 URL。
+
+需要改用原配置的源时：
+
+```bash
+./compile.sh BOARD=yjh-jm10-3588 ... APT_UPDATE_MIRROR=none
+```
+
 ## 快速构建
 
 进入仓库根目录后执行：
@@ -65,6 +87,7 @@ JM10 的板卡入口是 [`config/boards/yjh-jm10-3588.csc`](config/boards/yjh-jm
 | `JM10_NET_BRIDGE_GATEWAY` | 空 | PVE 网桥网关，如 `192.168.9.1`。可留空 |
 | `JM10_NET_BRIDGE_DNS` | 空 | PVE 网桥 DNS，如 `192.168.9.101`。可留空 |
 | `ROOTFS_TYPE` | `ext4` | 设为 `squashfs-overlay` 后构建 SquashFS 只读根 + 外置盘 OverlayFS 可写层（见下文） |
+| `APT_UPDATE_MIRROR` | `china` | QEMU chroot 内 `apt-get update` 的镜像源。设为 `none` 用原配置的源（见上文） |
 
 `JM10_DSA_88E6390` 默认是 `no`。普通单板构建无需额外设置。
 

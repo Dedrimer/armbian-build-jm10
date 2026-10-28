@@ -63,8 +63,11 @@ function apt_lists_copy_from_host_to_image_and_update() {
 	# ...and update the lists in the image; this makes sure we're not shipping stale lists. also clean.
 	# Attention: this is NOT using `chroot_sdcard_apt_get_update` or any `chroot_sdcard_apt_get` variant,
 	#            since would actually mount the lists from the host, which is not what we want.
+	# The build-time apt mirror is fine though: it only swaps the URIs around this
+	# same direct chroot_sdcard call and puts them back afterwards, so the image's
+	# own lists are still the ones being refreshed.
 	display_alert "Updating apt lists in image" "apt-get update and clean" "info"
-	chroot_sdcard apt-get -y -o "APT::Get::List-Cleanup=1" -o "APT::Clean-Installed=1" update
+	with_apt_update_mirror chroot_sdcard apt-get -y -o "APT::Get::List-Cleanup=1" -o "APT::Clean-Installed=1" update
 	chroot_sdcard apt-get -y -o "APT::Get::List-Cleanup=1" -o "APT::Clean-Installed=1" clean
 
 	local_apt_cache_lists_count="$(ls -1 "${LOCAL_APT_CACHE_INFO[SDCARD_LISTS_DIR]}" | wc -l)"

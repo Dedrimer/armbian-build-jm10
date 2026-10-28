@@ -30,7 +30,10 @@ function chroot_sdcard_apt_get_install_dry_run() {
 }
 
 function chroot_sdcard_apt_get_update() {
-	apt_logging="-q" chroot_sdcard_apt_get update
+	# Runs inside the QEMU-emulated chroot. Route it through the build-time apt
+	# mirror so the package-index fetch does not dominate the build from China;
+	# see lib/functions/rootfs/apt-update-mirror.sh for the scope.
+	apt_logging="-q" with_apt_update_mirror chroot_sdcard_apt_get update
 }
 
 function chroot_sdcard_apt_get_remove() {
