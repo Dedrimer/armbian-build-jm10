@@ -338,6 +338,7 @@ function prepare_partitions() {
 				"resolved to '${rootfs_fs_type}'; set ROOTFS_UNDERLAY_TYPE to a supported filesystem"
 		fi
 		display_alert "Creating rootfs" "$ROOTFS_TYPE on $rootdevice"
+		run_host_command_logged mkfs.${mkfs[$rootfs_fs_type]} ${mkopts[$rootfs_fs_type]} ${mkopts_label[$rootfs_fs_type]:+${mkopts_label[$rootfs_fs_type]}"$ROOT_FS_LABEL"} "${rootdevice}"
 
 		#
 		# BEGIN: Options for specific filesystems
