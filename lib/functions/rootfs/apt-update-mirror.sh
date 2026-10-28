@@ -23,6 +23,13 @@
 
 # Upstream host -> mirror, substituted into the `URIs:` lines the framework
 # writes into ${SDCARD}/etc/apt/sources.list.d/*.sources (deb822) and *.list.
+#
+# The keys are host+path prefixes, so they must be anchored at the end or a
+# shorter key eats a longer URI: `deb.debian.org/debian` is a prefix of
+# `deb.debian.org/debian-ports` (riscv64), and rewriting that to tuna's
+# /debian-ports would point at a path the mirror does not carry. The trailing
+# delimiter class in the substitution covers the real terminators: end of line,
+# a path separator, or a quote.
 declare -g -A APT_UPDATE_MIRROR_MAP=(
 	["deb.debian.org/debian"]="mirrors.tuna.tsinghua.edu.cn/debian"
 	["security.debian.org"]="mirrors.tuna.tsinghua.edu.cn/debian-security"
@@ -36,6 +43,11 @@ declare -g -A APT_UPDATE_MIRROR_MAP=(
 # nothing when the directory or the files are absent, so a caller can test the
 # result with [[ -z ... ]].
 function apt_update_mirror_source_files() {
+	# Without a chroot to point at, ${SDCARD}/etc/... would resolve to
+	# /etc/apt/... on the build host and the rewrite would hit the host's own apt
+	# sources. Skip instead of aborting: this is an optimization, so it must never
+	# be the reason a build fails.
+	[[ -n "${SDCARD:-}" ]] || return 0
 	local sources_dir="${SDCARD}/etc/apt/sources.list.d"
 	[[ -d "${sources_dir}" ]] || return 0
 	local file
@@ -114,8 +126,15 @@ function with_apt_update_mirror() {
 	for file in "${source_files[@]}"; do
 		for upstream in "${!APT_UPDATE_MIRROR_MAP[@]}"; do
 			mirror="${APT_UPDATE_MIRROR_MAP[${upstream}]}"
-			if grep -q -- "${upstream}" "${file}"; then
-				sed -i -e "s|${upstream}|${mirror}|g" "${file}"
+			# Anchored at the end of the key, as three rules rather than one
+			# alternation: a trailing `/` or quote, end-of-line, and whitespace.
+			# Whitespace matters because the legacy one-line `.list` form is
+			# `deb http://HOST/path suite components`, so the key is followed by a
+			# space there. Without the anchor the shorter deb.debian.org/debian key
+			# would eat deb.debian.org/debian-ports (riscv64) and rewrite it to a
+			# path tuna does not carry.
+			if grep -qE -- "${upstream}([/\"'[:space:]]|\$)" "${file}"; then
+				sed -i -e "s|${upstream}\([/\"'[:space:]]\)|${mirror}\1|g" -e "s|${upstream}\$|${mirror}|g" "${file}"
 				rewritten+=("$(basename "${file}"): ${upstream} -> ${mirror}")
 			fi
 		done
