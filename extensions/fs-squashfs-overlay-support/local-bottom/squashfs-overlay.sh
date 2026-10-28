@@ -51,8 +51,13 @@ case "${1}" in
 		;;
 esac
 
+# Diagnostics go to stderr, never stdout: several functions are called as
+# `dev="$(prepare_disk ...)"` and must emit ONLY the device path on stdout.
+# Writing the log line to stdout prefixed the captured value with
+# "squashfs-overlay: initializing ...", so `[ -b "${dev}" ]` failed and a disk
+# that had just been formatted was thrown away as unusable.
 log() {
-	echo "squashfs-overlay: ${*}"
+	echo "squashfs-overlay: ${*}" >&2
 }
 
 warn() {
@@ -377,6 +382,24 @@ claim_existing_overlay() {
 	return 0
 }
 
+# Is tag $1 provably ABSENT from device $2?
+#
+# Fails closed. blkid exits 2 when the requested token is not found (a genuinely
+# empty device) and 0 when the probe ran, even if the value itself came back
+# empty. Anything else -- blkid missing (127), an unreadable or busy device, an
+# I/O error -- means the content CANNOT be proven empty, and a disk that cannot
+# be proven empty must never be initialized.
+#
+# Testing the output instead of the exit status looks equivalent but is not: on
+# a system without blkid every probe returns empty output, so every disk reads
+# as blank and any of them can be wiped.
+tag_is_absent() {
+	tag="$1"
+	dev="$2"
+	blkid -p -c /dev/null -o value -s "${tag}" "${dev}" > /dev/null 2>&1
+	[ "$?" -eq 2 ]
+}
+
 # Is $1 provably empty of any filesystem or partition table?
 #
 # Whole-disk blkid probing is the test: no TYPE, no PTTYPE, no LABEL and no
@@ -384,25 +407,73 @@ claim_existing_overlay() {
 # initializing a disk in auto-detect mode -- a disk holding data but no valid
 # marker is skipped instead of wiped.
 #
-# No `[ -b ]` guard here on purpose. The callers (list_candidate_disks and the
-# forced-disk path) have already established the device exists, and gating on
-# `-b` would make "not a block device" indistinguishable from "not blank" --
-# the wrong default for a predicate that decides whether something gets wiped.
+# No `[ -b ]` guard here on purpose. The callers have already established the
+# device exists, and gating on `-b` would make "not a block device"
+# indistinguishable from "not blank" -- the wrong default for a predicate that
+# decides whether something gets wiped.
 disk_is_blank() {
 	disk="$1"
 	for tag in TYPE PTTYPE LABEL UUID; do
-		if [ -n "$(blkid -p -c /dev/null -o value -s "${tag}" "${disk}" 2> /dev/null)" ]; then
-			return 1
-		fi
+		tag_is_absent "${tag}" "${disk}" || return 1
 	done
 	return 0
 }
 
-# Same blank test, for a device path that may not exist yet (forced-disk case).
-device_is_blank() {
-	dev="$1"
-	[ -b "${dev}" ] || return 0 # nothing there -> nothing to destroy
-	disk_is_blank "${dev}"
+# Is $1 safe to initialize as the overlay?
+#
+# Deliberately weaker than disk_is_blank(), which also rejects a bare partition
+# table. A disk that was partitioned before and holds no filesystems carries
+# nothing to lose, but disk_is_blank() refuses it forever -- which is how a
+# previously used M.2 disk ends up never being picked up.
+#
+# Accept it only when no filesystem exists anywhere: not on the whole disk and
+# not on any partition of it. A partition table on its own is fine; a single
+# filesystem -- named or not -- still refuses. Probe failures count as data.
+disk_is_initializable() {
+	disk="$1"
+	for tag in TYPE LABEL UUID; do
+		tag_is_absent "${tag}" "${disk}" || return 1
+	done
+	# Existing partitions live beside the disk in /sys/class/block, named after
+	# it. Those entries are directories, so the probe has to go through /dev.
+	for pentry in /sys/class/block/"${disk##*/}"/"${disk##*/}"*; do
+		[ -e "${pentry}" ] || continue
+		pdev="/dev/${pentry##*/}"
+		[ -b "${pdev}" ] || continue
+		for tag in TYPE LABEL UUID; do
+			tag_is_absent "${tag}" "${pdev}" || return 1
+		done
+	done
+	return 0
+}
+
+# Use disk $1 for the overlay: reuse a claimed overlay, otherwise initialize it
+# when it holds nothing worth keeping. Echoes the partition device, or nothing
+# when the disk is refused.
+#
+# Shared by the named-disk paths so the safety gates cannot drift apart between
+# them. The boot disk is refused explicitly: naming the disk the board booted
+# from used to reach prepare_disk() without that check, which would have
+# re-partitioned the running system.
+use_named_disk() {
+	disk="$1"
+	if [ -n "${boot_disk}" ] && [ "${disk##*/}" = "${boot_disk}" ]; then
+		warn "${disk} is the boot disk; refusing to use it for the overlay"
+		return 1
+	fi
+	candidate="${disk}$(partition_suffix "${disk}")${overlay_part}"
+	if claim_existing_overlay "${candidate}"; then
+		echo "${candidate}"
+		return 0
+	fi
+	if ! disk_is_initializable "${disk}"; then
+		warn "${disk} is not ours and holds data; refusing to initialize it"
+		warn "erase that disk manually if you want it used"
+		return 1
+	fi
+	prepared="$(prepare_disk "${disk}")" || return 1
+	[ -n "${prepared}" ] || return 1
+	format_partition "${prepared}" || return 1
 }
 
 
@@ -414,6 +485,7 @@ main() {
 	overlay_timeout="20"
 	overlay_size=""
 	overlay_mount="/var/lib/armbian/overlay"
+	overlay_fallback_disk="/dev/sda"
 
 	# The image records its build-time defaults; the kernel command line wins.
 	#
@@ -436,6 +508,7 @@ main() {
 				SQUASHFS_OVERLAY_PART) [ -n "${val}" ] && overlay_part="${val}" ;;
 				SQUASHFS_OVERLAY_SIZE) [ -n "${val}" ] && overlay_size="${val}" ;;
 				SQUASHFS_OVERLAY_TIMEOUT) [ -n "${val}" ] && overlay_timeout="${val}" ;;
+				SQUASHFS_OVERLAY_FALLBACK_DISK) [ -n "${val}" ] && overlay_fallback_disk="${val}" ;;
 			esac
 		done < "${rootmnt}/boot/armbian/overlay.env"
 	fi
@@ -446,6 +519,7 @@ main() {
 			squashfs_overlay_disk=*) overlay_disk="${x#*=}" ;;
 			squashfs_overlay_part=*) overlay_part="${x#*=}" ;;
 			squashfs_overlay_timeout=*) overlay_timeout="${x#*=}" ;;
+			squashfs_overlay_fallback_disk=*) overlay_fallback_disk="${x#*=}" ;;
 		esac
 	done
 
@@ -486,22 +560,10 @@ main() {
 	overlay_part_dev=""
 
 	if [ -n "${overlay_disk}" ]; then
-		# Forced disk: reuse it if it carries a valid marker.
-		candidate="${overlay_disk}$(partition_suffix "${overlay_disk}")${overlay_part}"
-		if claim_existing_overlay "${candidate}"; then
-			overlay_part_dev="${candidate}"
-		else
-			# No valid marker. Refuse unless the device is provably blank, so a
-			# typo in SQUASHFS_OVERLAY_DISK cannot wipe a live disk.
-			if ! device_is_blank "${candidate}"; then
-				warn "${candidate} has no valid overlay marker and is not blank; refusing to initialize it"
-				warn "erase that disk manually if you want it used"
-				fallback_to_writable_underlay
-				return 0
-			fi
-			overlay_part_dev="$(prepare_disk "${overlay_disk}" || true)"
-			[ -n "${overlay_part_dev}" ] && overlay_part_dev="$(format_partition "${overlay_part_dev}" || true)"
-		fi
+		# Named disk (SQUASHFS_OVERLAY_DISK / squashfs_overlay_disk=). Reused when
+		# it carries a valid marker, initialized when it holds nothing worth
+		# keeping, refused otherwise.
+		overlay_part_dev="$(use_named_disk "${overlay_disk}" || true)"
 	else
 		# Auto-detect: an already-claimed overlay wins, then the first blank disk.
 		existing=""
@@ -524,26 +586,34 @@ main() {
 		if [ -n "${existing}" ]; then
 			overlay_part_dev="${existing}"
 		else
-			if ! wait_for_candidates; then
+			if wait_for_candidates; then
+				for cand in $(list_candidate_disks); do
+					# Only a provably blank disk is ever initialized. A disk holding
+					# data but no valid marker is left completely alone.
+					if ! disk_is_blank "${cand}"; then
+						log "skipping ${cand}: not blank and no valid overlay marker"
+						continue
+					fi
+					log "initializing blank disk ${cand} for the overlay upper"
+					prepared="$(prepare_disk "${cand}")" || continue
+					[ -n "${prepared}" ] || continue
+					overlay_part_dev="$(format_partition "${prepared}")" || continue
+					[ -n "${overlay_part_dev}" ] && break
+				done
+			else
 				warn "no external disk after ${overlay_timeout}s"
-				fallback_to_writable_underlay
-				return 0
 			fi
-			for cand in $(list_candidate_disks); do
-				# Only a provably blank disk is ever initialized. A disk holding
-				# data but no valid marker is left completely alone.
-				if ! disk_is_blank "${cand}"; then
-					log "skipping ${cand}: not blank and no valid overlay marker"
-					continue
-				fi
-				log "initializing blank disk ${cand} for the overlay upper"
-				prepared="$(prepare_disk "${cand}" || true)"
-				if [ -z "${prepared}" ]; then
-					continue
-				fi
-				overlay_part_dev="$(format_partition "${prepared}" || true)"
-				[ -n "${overlay_part_dev}" ] && break
-			done
+
+			# Single-slot fallback by name. On this board the M.2/NVMe-class disk
+			# enumerates as /dev/sda (a SATA port-multiplier setup would expose
+			# more disks and is not handled here). Auto-detection misses it when
+			# it still carries a partition table but no filesystems, which is the
+			# normal state of a disk that has been used before. Same gates apply:
+			# the boot disk is refused and so is anything holding a filesystem.
+			if [ -z "${overlay_part_dev}" ] && [ -b "${overlay_fallback_disk}" ]; then
+				log "no blank candidate; trying ${overlay_fallback_disk} by name"
+				overlay_part_dev="$(use_named_disk "${overlay_fallback_disk}" || true)"
+			fi
 		fi
 	fi
 

@@ -100,6 +100,17 @@ function extension_prepare_config__prepare_squashfs_overlay() {
 		exit_with_error "SQUASHFS_OVERLAY_TIMEOUT must be an integer (seconds)" "SQUASHFS_OVERLAY_TIMEOUT=${SQUASHFS_OVERLAY_TIMEOUT}"
 	fi
 
+	# The disk tried by name when auto-detection finds nothing usable. On this
+	# board the single M.2/NVMe-class slot enumerates as /dev/sda; a SATA
+	# port-multiplier setup exposing several disks is not supported here.
+	# Overridable, and never forced: an explicit SQUASHFS_OVERLAY_DISK wins, and
+	# the disk is still refused if it is the boot disk or holds a filesystem.
+	[[ -z "${SQUASHFS_OVERLAY_FALLBACK_DISK}" ]] && declare -g SQUASHFS_OVERLAY_FALLBACK_DISK="/dev/sda"
+	if [[ ! "${SQUASHFS_OVERLAY_FALLBACK_DISK}" =~ ^/dev/ ]]; then
+		exit_with_error "SQUASHFS_OVERLAY_FALLBACK_DISK must be an absolute /dev/ path" \
+			"SQUASHFS_OVERLAY_FALLBACK_DISK=${SQUASHFS_OVERLAY_FALLBACK_DISK}"
+	fi
+
 	if [[ -n "${SQUASHFS_OVERLAY_DISK}" && ! "${SQUASHFS_OVERLAY_DISK}" =~ ^/dev/ ]]; then
 		exit_with_error "SQUASHFS_OVERLAY_DISK must be an absolute /dev/ path" "SQUASHFS_OVERLAY_DISK=${SQUASHFS_OVERLAY_DISK}"
 	fi
@@ -312,6 +323,7 @@ function pre_umount_final_image__squashfs_overlay_pack() {
 		echo "# The local-bottom script reads these; kernel command line overrides win."
 		echo "SQUASHFS_OVERLAY_LABEL=${SQUASHFS_OVERLAY_LABEL}"
 		echo "SQUASHFS_OVERLAY_DISK=${SQUASHFS_OVERLAY_DISK:-}"
+		echo "SQUASHFS_OVERLAY_FALLBACK_DISK=${SQUASHFS_OVERLAY_FALLBACK_DISK}"
 		echo "SQUASHFS_OVERLAY_PART=${SQUASHFS_OVERLAY_PART}"
 		echo "SQUASHFS_OVERLAY_SIZE=${SQUASHFS_OVERLAY_SIZE:-}"
 		echo "SQUASHFS_OVERLAY_TIMEOUT=${SQUASHFS_OVERLAY_TIMEOUT}"
